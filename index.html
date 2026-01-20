@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta content="text/html;charset=utf-8" http-equiv="Content-Type">
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Latency Measurement</title>
+  <script>
+    async function measureApi(url, round) {
+      // Clear old entries
+      performance.clearResourceTimings();
+      const start = performance.now();
+      const res = await fetch(url, { cache: 'no-store' });
+      const body = await res.text();          // ensure body is read
+      const end = performance.now();
+      const latencyMs = end - start;
+      const entries = performance.getEntriesByType('resource').filter(e => e.name === res.url);
+      const entry = entries[entries.length - 1];
+      let protocol = 'unknown';
+      let breakdown = null;
+      let bodySize = null;
+
+      // Calculate actual body size
+      const actualBytes = new Blob([body]).size;
+
+      // timestamp diagram
+      // see: https://mdn.github.io/shared-assets/images/diagrams/api/performance/resource-timing/timestamp-diagram.svg
+      if (entry) {
+        protocol = entry.nextHopProtocol;
+        const tls = entry.secureConnectionStart > 0
+          ? entry.connectEnd - entry.secureConnectionStart
+          : 0;
+        breakdown = {
+          dns: entry.domainLookupEnd - entry.domainLookupStart,
+          tcp: entry.connectEnd - entry.connectStart,
+          tls: tls,
+          ttfb: entry.responseStart - entry.requestStart,
+          download: entry.responseEnd - entry.responseStart,
+          total: entry.responseEnd - entry.startTime
+        };
+
+        // Safari doesn't support encodedBodySize/decodedBodySize/transferSize
+        // Fallback to Content-Length header and actual body size
+        const contentLength = res.headers.get('Content-Length');
+        const contentEncoding = res.headers.get('Content-Encoding');
+
+        bodySize = {
+          encoded: entry.encodedBodySize || (contentLength ? parseInt(contentLength) : actualBytes),
+          decoded: entry.decodedBodySize || actualBytes,
+          transfer: entry.transferSize || (contentLength ? parseInt(contentLength) : actualBytes),
+          actualBytes: actualBytes,
+          isFallback: !entry.encodedBodySize
+        };
+      } else {
+        // No entry available - use header-based fallback
+        const contentLength = res.headers.get('Content-Length');
+        bodySize = {
+          encoded: contentLength ? parseInt(contentLength) : actualBytes,
+          decoded: actualBytes,
+          transfer: contentLength ? parseInt(contentLength) : actualBytes,
+          actualBytes: actualBytes,
+          isFallback: true
+        };
+      }
+      return { latencyMs, protocol, breakdown, bodySize, status: res.status, round };
+    }
+
+
+    function displayResult(result) {
+      const resultsDiv = document.getElementById('results');
+      const resultItem = document.createElement('div');
+      resultItem.className = 'result-item';
+
+      let breakdownHtml = '';
+      if (result.breakdown) {
+        breakdownHtml = `
+          <div class="breakdown">
+            DNS: ${result.breakdown.dns.toFixed(2)}ms |
+            TCP: ${result.breakdown.tcp.toFixed(2)}ms |
+            TLS: ${result.breakdown.tls.toFixed(2)}ms |
+            TTFB: ${result.breakdown.ttfb.toFixed(2)}ms |
+            Download: ${result.breakdown.download.toFixed(2)}ms |
+            Total: ${result.breakdown.total.toFixed(2)}ms
+          </div>
+        `;
+      }
+
+      let bodySizeHtml = '';
+      if (result.bodySize) {
+        const formatBytes = (bytes) => {
+          if (bytes === 0) return '0 B';
+          const k = 1024;
+          const sizes = ['B', 'KB', 'MB', 'GB'];
+          const i = Math.floor(Math.log(bytes) / Math.log(k));
+          return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        };
+
+        const compressionRatio = result.bodySize.decoded > 0
+          ? ((1 - result.bodySize.encoded / result.bodySize.decoded) * 100).toFixed(1)
+          : 0;
+
+        const fallbackIndicator = result.bodySize.isFallback
+          ? ' <span style="color: #95a5a6; font-size: 11px;">(Safari fallback)</span>'
+          : '';
+
+        bodySizeHtml = `
+          <div class="breakdown">
+            Body Size (Encoded): ${formatBytes(result.bodySize.encoded)} |
+            Body Size (Decoded): ${formatBytes(result.bodySize.decoded)} |
+            Transfer Size: ${formatBytes(result.bodySize.transfer)} |
+            Compression: ${compressionRatio}%${fallbackIndicator}
+          </div>
+        `;
+      }
+
+      resultItem.innerHTML = `
+        <div class="result-header">Round ${result.round + 1}</div>
+        <div class="result-details">
+          Latency: <span class="latency">${result.latencyMs.toFixed(2)}ms</span> |
+          Protocol: <span class="protocol">${result.protocol}</span> |
+          Status: ${result.status}
+          ${breakdownHtml}
+          ${bodySizeHtml}
+        </div>
+      `;
+
+      resultsDiv.appendChild(resultItem);
+    }
+
+    async function startMeasurement() {
+      const urlInput = document.getElementById('urlInput');
+      const url = urlInput.value.trim();
+
+      if (!url) {
+        alert('Please enter a URL');
+        return;
+      }
+
+      const resultsDiv = document.getElementById('results');
+      resultsDiv.innerHTML = '';
+
+      const startBtn = document.getElementById('startBtn');
+      startBtn.disabled = true;
+      startBtn.textContent = 'Measuring...';
+
+      for (let i = 0; i < 10; i++) {
+        await measureApi(url, i)
+          .then(result => {
+            console.log(result);
+            displayResult(result);
+          })
+          .catch(err => {
+            console.error(err);
+            const errorItem = document.createElement('div');
+            errorItem.className = 'result-item';
+            errorItem.style.borderLeft = '4px solid #e74c3c';
+            errorItem.innerHTML = `
+              <div class="result-header">Round ${i + 1} - Error</div>
+              <div class="result-details" style="color: #e74c3c;">${err.message}</div>
+            `;
+            resultsDiv.appendChild(errorItem);
+          });
+      }
+
+      startBtn.disabled = false;
+      startBtn.textContent = 'Start';
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('startBtn').addEventListener('click', startMeasurement);
+      const search = new URLSearchParams(window.location.search);
+      const urlInput = document.getElementById('urlInput');
+      const urlFromQuery = search.get("url");
+      if (urlFromQuery) {
+        urlInput.value = urlFromQuery;
+      }
+      urlInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') {
+          startMeasurement();
+        }
+      });
+    });
+  </script>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 1200px;
+      margin: 20px auto;
+      padding: 20px;
+      background-color: #f5f5f5;
+    }
+
+    h1 {
+      color: #333;
+      text-align: center;
+    }
+
+    a {
+      text-decoration: none;
+      color: #3498db;
+    }
+
+    .title {
+      text-align: center;
+      padding-bottom: 24px;
+    }
+
+    #results {
+      display: grid;
+      gap: 10px;
+    }
+
+    .result-item {
+      background: white;
+      padding: 15px;
+      border-radius: 5px;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+    }
+
+    .result-header {
+      font-weight: bold;
+      color: #2c3e50;
+      margin-bottom: 8px;
+    }
+
+    .result-details {
+      font-size: 14px;
+      color: #555;
+      line-height: 1.6;
+    }
+
+    .latency {
+      color: #27ae60;
+      font-weight: bold;
+    }
+
+    .protocol {
+      color: #3498db;
+    }
+
+    .breakdown {
+      margin-top: 8px;
+      padding: 8px;
+      background-color: #f8f9fa;
+      border-radius: 3px;
+      font-family: monospace;
+      font-size: 12px;
+    }
+
+    .input-section {
+      background: white;
+      padding: 20px;
+      border-radius: 5px;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+      margin-bottom: 20px;
+    }
+
+    .input-group {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    label {
+      font-weight: bold;
+      color: #2c3e50;
+      min-width: 40px;
+    }
+
+    input[type="text"] {
+      flex: 1;
+      padding: 10px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      font-size: 14px;
+    }
+
+    input[type="text"]:focus {
+      outline: none;
+      border-color: #3498db;
+      box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.2);
+    }
+
+    button {
+      padding: 10px 20px;
+      background-color: #3498db;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
+      cursor: pointer;
+      transition: background-color 0.2s;
+    }
+
+    button:hover {
+      background-color: #2980b9;
+    }
+
+    button:disabled {
+      background-color: #95a5a6;
+      cursor: not-allowed;
+    }
+
+    @media (max-width: 600px) {
+      body {
+        margin: 10px;
+        padding: 10px;
+      }
+
+      .input-group {
+        flex-wrap: wrap;
+      }
+
+      label {
+        width: 100%;
+        margin-bottom: 5px;
+      }
+
+      input[type="text"] {
+        flex: 1;
+        min-width: 0;
+      }
+
+      button {
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="title">
+
+    <h1>Latency Measurement</h1>
+    <a href="https://ip.skk.moe/" target="_blank">Check My IP</a>
+
+  </div>
+  <div class="input-section">
+    <div class="input-group">
+      <label for="urlInput">URL:</label>
+      <input type="text" id="urlInput" placeholder="Enter URL to measure latency">
+      <button id="startBtn">Start</button>
+    </div>
+  </div>
+
+  <div id="results"></div>
+</body>
+
+</html>
